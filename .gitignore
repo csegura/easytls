@@ -1,0 +1,6 @@
+certs/
+*.key
+*.pfx
+*.srl
+*.csr
+HISTORY.md

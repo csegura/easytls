@@ -14,11 +14,11 @@ This is the ultimate shortcut for securing your home lab services with trusted T
 # interactive — just answer the prompts
 bash cert_gen.sh
 
-# or fully scripted
-bash cert_gen.sh -d mylab.local -i "192.168.1.100-120" -o certs
+# or fully scripted (no prompts when stdin is not a terminal)
+bash cert_gen.sh -d mylab.local -i "192.168.1.100-120" -o certs -f
 ```
 
-Trust the generated CA once, and every certificate it signs is green-locked across all your devices.
+Trust the generated CA once. Use `-r` to sign new certificates with the same CA, and clients that already trust it keep working.
 
 ---
 
@@ -44,7 +44,7 @@ CA Root Key (4096-bit RSA)
 CA Root Certificate (self-signed, 10-year validity)
   |
   v
-TLS Key (2048-bit RSA) --> CSR --> Signed TLS Certificate (dynamic extensions)
+TLS Key (2048-bit RSA) --> CSR --> Signed TLS Certificate (825 days by default)
                                       |
                                       v
                               Chain PEM + PFX bundle
@@ -55,6 +55,7 @@ TLS Key (2048-bit RSA) --> CSR --> Signed TLS Certificate (dynamic extensions)
 | File | Purpose |
 |------|---------|
 | `cert_gen.sh` | Main script — collects parameters, generates extensions, and orchestrates certificate creation |
+| `tests/test.sh` | Non-interactive tests (SANs, permissions, CA reuse, input validation) |
 
 ## Usage
 
@@ -65,10 +66,15 @@ bash cert_gen.sh
 ```
 
 The script prompts for:
-- **Domain** — required (e.g. `romheat.lab`). A wildcard DNS SAN (`*.domain`) is always included automatically.
+- **Domain** — required (e.g. `romheat.lab`). The SANs `domain` and `*.domain` are always included automatically (a wildcard alone does not match the bare domain).
 - **Extra DNS entries** — optional, comma-separated. Additional domain names or wildcards the certificate should be valid for, beyond the primary domain. Useful when a single certificate needs to cover multiple internal domains (e.g. `*.css.lab,*.other.lab`). Each entry becomes a `DNS.N` SAN in the certificate.
 - **IP ranges** — optional, comma-separated. IP addresses or ranges that the certificate should be valid for. This allows clients to connect via IP without TLS warnings. Supports single IPs (`10.0.0.1`) and last-octet ranges (`192.168.11.200-230`, which expands to `192.168.11.200`, `192.168.11.201`, ..., `192.168.11.230`). Each IP becomes an `IP.N` SAN in the certificate.
 - **Output directory** — defaults to `certs`
+- **Cleanup** — whether to delete previous files of this domain in the output directory
+- **PFX password** — defaults to the domain. Set `EASYTLS_PFX_PASS` to avoid the prompt.
+
+Prompts appear only when stdin is a terminal. Otherwise missing optional values are skipped.
+Input is validated: bad DNS names, invalid IPs, octets above 255 and reversed ranges stop the script.
 
 ### CLI arguments
 
@@ -82,13 +88,17 @@ bash cert_gen.sh -d romheat.lab -n "*.css.lab" -i "192.168.11.200-230,192.168.1.
 | `-n` | Extra DNS entries, comma-separated |
 | `-i` | IP ranges, comma-separated (supports `x.x.x.start-end` and single IPs) |
 | `-o` | Output directory (default: `certs`) |
+| `-D` | Leaf certificate validity in days (default: 825) |
+| `-r` | Reuse the existing CA in the output directory and sign a new leaf only |
+| `-f` | Remove previous files of this domain without prompting |
+| `-I` | Copy key, certificate, chain and PFX to `~/.certs` (off by default) |
 | `-h` | Show help |
 
 ## How it works
 
 ### Step 1 — Cleanup (optional)
 
-Prompts whether to remove previously generated certificate files.
+Removes previous files of this domain (`<domain>.*`) in the output directory, after a prompt or with `-f`. Other files are not touched.
 
 ### Step 2 — Extensions generation
 
@@ -96,7 +106,7 @@ Builds the X.509 v3 extensions dynamically from the provided domain, DNS entries
 
 ### Step 3 — CA Root Key + Certificate
 
-Generates a **4096-bit RSA** private key and a self-signed root CA certificate valid for **10 years**.
+Generates a **4096-bit RSA** private key and a self-signed root CA certificate valid for **10 years**, with `CA:TRUE` and `keyCertSign` set explicitly. With `-r` this step is skipped.
 
 ### Step 4 — TLS Key + CSR
 
@@ -104,7 +114,7 @@ Generates a **2048-bit RSA** key for the server and creates a Certificate Signin
 
 ### Step 5 — Sign the TLS certificate
 
-The CA signs the CSR using the generated extensions. The certificate is valid for **3560 days**.
+The CA signs the CSR using the generated extensions. The certificate is valid for **825 days** by default (`-D` changes it).
 
 ### Step 6 — Verification
 
@@ -113,21 +123,23 @@ Dumps certificate details and verifies the chain of trust.
 ### Step 7 — Chain + PFX export
 
 - Concatenates the TLS cert and CA root into a **chain PEM**.
-- Exports a **PKCS#12 (.pfx)** bundle. Prompts for a password (defaults to the domain name).
+- Exports a **PKCS#12 (.pfx)** bundle. The password comes from `EASYTLS_PFX_PASS`, the prompt, or the domain name. It is not passed on the command line.
 
-### Step 8 — Deploy
+### Step 8 — Deploy (optional)
 
-Copies key files to `~/.certs/` and `~/`.
+With `-I`, copies the key, certificate, chain and PFX to `~/.certs/`. Without `-I`, nothing is written outside the output directory.
+
+All private keys and the PFX are created with mode 600.
 
 ## Extensions applied
 
 | Extension | Value |
 |-----------|-------|
-| `authorityKeyIdentifier` | `keyid:always,issuer:always` |
-| `basicConstraints` | `CA:FALSE` |
-| `keyUsage` | `digitalSignature`, `nonRepudiation`, `keyEncipherment`, `dataEncipherment` |
+| `authorityKeyIdentifier` | `keyid:always` |
+| `basicConstraints` | `critical`, `CA:FALSE` |
+| `keyUsage` | `critical`, `digitalSignature`, `keyEncipherment` |
 | `extendedKeyUsage` | `serverAuth`, `clientAuth` |
-| `subjectAltName` | DNS wildcards + IP addresses (from parameters) |
+| `subjectAltName` | domain, `*.domain`, extra DNS names + IP addresses (from parameters) |
 
 ## Generated files
 
@@ -163,8 +175,14 @@ openssl verify -CAfile certs/<domain>.ca_root.pem certs/<domain>.crt
 # check SANs
 openssl x509 -noout -ext subjectAltName -in certs/<domain>.crt
 ```
+## Tests
+
+```bash
+bash tests/test.sh
+```
+
 ## License
 
-MIT License
+MIT License (see `LICENSE`)
 
 Carlos Segura - 2022 
